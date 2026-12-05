@@ -1,0 +1,291 @@
+// Grievance portal schema.
+// DATABASE_URL  = pooled Supabase URL used by the running app (port 6543, add ?pgbouncer=true)
+// DIRECT_URL    = direct Supabase URL used for migrations (port 5432)
+
+generator client {
+  provider   = "prisma-client-js"
+  engineType = "client"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum Role {
+  CONTRACTOR
+  L1
+  L2
+  L3
+  ADMIN
+}
+
+enum Category {
+  PAYMENT_DELAY
+  RFI_INSPECTION_DELAY
+  DRAWING_APPROVAL_DELAY
+  LAND_SITE_HINDRANCE
+  UTILITY_SHIFTING
+  EXTENSION_OF_TIME
+  OTHER
+}
+
+enum Status {
+  SUBMITTED
+  ACKNOWLEDGED
+  UNDER_REVIEW
+  AWAITING_CONTRACTOR
+  RESOLVED
+  CLOSED
+  REOPENED
+}
+
+enum ReplyKind {
+  REPLY
+  INFO_REQUEST
+  RESOLUTION
+  DISPUTE
+}
+
+enum Channel {
+  EMAIL
+  IN_APP
+}
+
+model Company {
+  id         String      @id @default(cuid())
+  name       String      @unique
+  users      User[]
+  grievances Grievance[]
+}
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  role         Role
+  designation  String?
+  companyId    String?
+  company      Company? @relation(fields: [companyId], references: [id])
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+
+  raised        Grievance[]    @relation("raisedBy")
+  notifications Notification[]
+}
+
+model Package {
+  id         String        @id @default(cuid())
+  name       String        @unique
+  grievances Grievance[]
+  rules      RoutingRule[]
+}
+
+// category + package -> officer at each level. Admin can edit.
+// A change applies only to new grievances: Grievance copies the officers at creation.
+model RoutingRule {
+  id         String   @id @default(cuid())
+  category   Category
+  packageId  String
+  package    Package  @relation(fields: [packageId], references: [id])
+  l1OfficerId String
+  l2OfficerId String
+  l3OfficerId String
+  updatedAt  DateTime @updatedAt @db.Timestamptz(3)
+
+  @@unique([category, packageId])
+}
+
+model Holiday {
+  id   String   @id @default(cuid())
+  date DateTime @unique @db.Date
+  name String
+}
+
+// Single row (id = 1). The test clock is stored as an offset from the real clock
+// so the API, the worker and any second copy of the server all agree.
+model ClockState {
+  id        Int      @id @default(1)
+  offsetMs  BigInt   @default(0)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+}
+
+model Grievance {
+  id     String @id @default(cuid())
+  seq    Int    @unique @default(autoincrement())
+  number String @unique @default(cuid())
+
+  companyId String
+  company   Company  @relation(fields: [companyId], references: [id])
+  raisedById String
+  raisedBy  User     @relation("raisedBy", fields: [raisedById], references: [id])
+  packageId String
+  package   Package  @relation(fields: [packageId], references: [id])
+  category  Category
+  subject   String
+  description String
+  amount    Decimal? @db.Decimal(16, 2)
+  refNumber String?
+
+  status Status @default(SUBMITTED)
+  level  Int    @default(1)
+
+  // Officer chain is copied from the routing table at creation and never changes afterwards.
+  l1OfficerId String
+  l2OfficerId String
+  l3OfficerId String
+  currentOfficerId String
+
+  raisedAt       DateTime  @db.Timestamptz(3)
+  slaStartDate   String // IST date (YYYY-MM-DD) the SLA counts from
+  levelStartedAt DateTime  @db.Timestamptz(3)
+  ackDueAt       DateTime? @db.Timestamptz(3)
+  acknowledgedAt DateTime? @db.Timestamptz(3)
+
+  originalDeadline DateTime @db.Timestamptz(3) // deadline of the current level before any pause
+  currentDeadline  DateTime @db.Timestamptz(3) // deadline after pauses
+  pausedAt         DateTime? @db.Timestamptz(3)
+  pausedWorkingDays Int     @default(0) // paused working days at the current level
+
+  breached   Boolean   @default(false)
+  breachedAt DateTime? @db.Timestamptz(3)
+
+  resolvedAt  DateTime? @db.Timestamptz(3)
+  autoCloseAt DateTime? @db.Timestamptz(3)
+  closedAt    DateTime? @db.Timestamptz(3)
+  reopenCount Int       @default(0)
+  rating      Int?
+  ratingComment String?
+
+  linkedGrievanceId String?
+  linkedGrievance   Grievance?  @relation("linked", fields: [linkedGrievanceId], references: [id])
+  linkedFrom        Grievance[] @relation("linked")
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  replies              Reply[]
+  attachments          Attachment[]
+  internalNotes        InternalNote[]
+  internalAttachments  InternalAttachment[]
+  escalations          Escalation[]
+  audit                AuditLog[]
+  notifications        Notification[]
+
+  @@index([companyId])
+  @@index([status, currentDeadline])
+  @@index([currentOfficerId])
+}
+
+// One row per level a grievance leaves. The unique key is the guard that makes
+// "never escalate twice" true even with two servers running.
+// toLevel = null means the grievance breached after Level 3.
+model Escalation {
+  id          String    @id @default(cuid())
+  grievanceId String
+  grievance   Grievance @relation(fields: [grievanceId], references: [id])
+  fromLevel   Int
+  toLevel     Int?
+  fromOfficerId String
+  toOfficerId   String?
+  missedDeadline DateTime @db.Timestamptz(3)
+  at          DateTime  @default(now()) @db.Timestamptz(3)
+  clockAt     DateTime  @db.Timestamptz(3)
+
+  @@unique([grievanceId, fromLevel])
+}
+
+// Public thread between contractor and officers (visible to the contractor).
+model Reply {
+  id          String    @id @default(cuid())
+  grievanceId String
+  grievance   Grievance @relation(fields: [grievanceId], references: [id])
+  authorId    String
+  authorName  String
+  authorRole  Role
+  kind        ReplyKind @default(REPLY)
+  body        String
+  createdAt   DateTime  @db.Timestamptz(3)
+  attachments Attachment[]
+
+  @@index([grievanceId])
+}
+
+model Attachment {
+  id          String    @id @default(cuid())
+  grievanceId String
+  grievance   Grievance @relation(fields: [grievanceId], references: [id])
+  replyId     String?
+  reply       Reply?    @relation(fields: [replyId], references: [id])
+  fileName    String
+  storedName  String
+  mimeType    String
+  size        Int
+  uploadedById String
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+}
+
+// Officer-only. Separate tables on purpose: no contractor query ever touches them.
+model InternalNote {
+  id          String    @id @default(cuid())
+  grievanceId String
+  grievance   Grievance @relation(fields: [grievanceId], references: [id])
+  authorId    String
+  authorName  String
+  body        String
+  createdAt   DateTime  @db.Timestamptz(3)
+  attachments InternalAttachment[]
+
+  @@index([grievanceId])
+}
+
+model InternalAttachment {
+  id          String    @id @default(cuid())
+  grievanceId String
+  grievance   Grievance @relation(fields: [grievanceId], references: [id])
+  noteId      String?
+  note        InternalNote? @relation(fields: [noteId], references: [id])
+  fileName    String
+  storedName  String
+  mimeType    String
+  size        Int
+  uploadedById String
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+}
+
+model AuditLog {
+  id          String     @id @default(cuid())
+  grievanceId String?
+  grievance   Grievance? @relation(fields: [grievanceId], references: [id])
+  entity      String
+  entityId    String?
+  actorId     String?
+  actorName   String
+  action      String
+  field       String?
+  oldValue    String?
+  newValue    String?
+  internal    Boolean    @default(false) // internal rows are never shown to contractors
+  at          DateTime   @db.Timestamptz(3)
+
+  @@index([grievanceId])
+}
+
+// Outbox: every status change and escalation writes EMAIL + IN_APP rows here.
+model Notification {
+  id          String     @id @default(cuid())
+  grievanceId String?
+  grievance   Grievance? @relation(fields: [grievanceId], references: [id])
+  recipientId String
+  recipient   User       @relation(fields: [recipientId], references: [id])
+  channel     Channel
+  subject     String
+  body        String
+  sentAt      DateTime?  @db.Timestamptz(3)
+  readAt      DateTime?  @db.Timestamptz(3)
+  createdAt   DateTime   @db.Timestamptz(3)
+
+  @@index([recipientId])
+}

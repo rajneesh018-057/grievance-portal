@@ -1,0 +1,14 @@
+{
+  "name": "grievance-portal",
+  "private": true,
+  "scripts": {
+    "install:all": "npm install && npm install --prefix server && npm install --prefix client",
+    "db:setup": "npm run db:setup --prefix server",
+    "dev": "concurrently -n api,worker,web -c blue,magenta,green \"npm run dev --prefix server\" \"npm run worker --prefix server\" \"npm run dev --prefix client\"",
+    "test": "npm test --prefix server",
+    "docs:pdf": "python3 docs/make_api_pdf.py"
+  },
+  "devDependencies": {
+    "concurrently": "^9.0.0"
+  }
+}

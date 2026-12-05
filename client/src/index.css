@@ -1,0 +1,9 @@
+@import "tailwindcss";
+
+@layer base {
+  body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  input, select, textarea { @apply w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500; }
+  input[type="file"] { @apply px-2 py-1.5; }
+  input[type="checkbox"] { @apply w-auto; }
+  label { @apply mb-1 block text-sm font-medium text-slate-700; }
+}
